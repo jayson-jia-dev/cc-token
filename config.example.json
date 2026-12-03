@@ -1,18 +1,37 @@
 {
-  "claude_dir": "~/.claude",
-  "sync_mode": "auto",
-  "sync_repo": "",
-  "subscription": 100,
-  "subscription_label": "Max",
-  "language": "auto",
-  "machine_labels": {
-    "my-macbook": "MacBook",
-    "office-imac": "Office"
+  "balance_endpoints": [
+    {
+      "url": "https://relay.example.com/v1",
+      "label": "Codex",
+      "api_key_from": "~/.codex-relay/auth.json:OPENAI_API_KEY"
+    },
+    {
+      "url": "https://api.deepseek.com",
+      "path": "/user/balance",
+      "label": "DeepSeek",
+      "api_key_from": "~/.deepcode/settings.json:env.API_KEY"
+    }
+  ],
+  "codex_homes": [],
+  "grok_homes": [],
+  "openai": {
+    "organization_id": "org-your-organization",
+    "admin_key_file": "~/.config/cc-token/openai-admin-key.txt",
+    "grant_day": 23,
+    "monthly_credit_usd": 100,
+    "first_grant_date": "2026-10-23",
+    "first_grant_usd": 77,
+    "stop_at_remaining_usd": 1
   },
-  "menu_bar_icon": "sfSymbol=sparkles.rectangle.stack",
-  "balance_endpoint": {
-    "url": "https://relay.example.com/v1",
-    "api_key": "sk-your-relay-key",
-    "label": "Codex"
+  "kimi": {
+    "api_key_env": "KIMI_CODE_API_KEY",
+    "api_key_file": "~/.config/cc-token/kimi-code-key.txt"
+  },
+  "gemini": {
+    "antigravity_credentials_file": "~/.gemini/jetski-standalone-oauth-token",
+    "antigravity_profiles": [
+      {},
+      {"home": "~/.config/cc-token/agy-profiles/account-2"}
+    ]
   }
 }
