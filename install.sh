@@ -3,7 +3,7 @@
 set -euo pipefail
 REPO="https://raw.githubusercontent.com/jayson-jia-dev/cc-token/main"
 PLUGIN_NAME="cc-token.5m.py"
-VERSION="2.1.1"
+VERSION="2.1.2"
 
 retire_legacy_plugins() {
     local plugin_dir="$1" archive_root="$2" archive=""

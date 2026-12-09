@@ -31,8 +31,8 @@ from urllib.parse import urlsplit, urlencode
 import urllib.request
 import warnings
 
-VERSION = "2.1.1"
-POLL_INTERVAL = 30 * 60
+VERSION = "2.1.2"
+POLL_INTERVAL = 10 * 60
 RATE_LIMIT_INTERVAL = 60 * 60
 CLI_TIMEOUT = 25
 CONFIG_FILE = Path.home() / ".config/cc-token/config.json"
@@ -1371,7 +1371,7 @@ ERRORS = {"not_configured": "未配置额度来源", "not_logged_in": "未找到
           "auth_error": "登录无效 · 请在原 Agent 重新登录", "access_denied": "无权读取额度",
           "rate_limited": "查询限频 · 至少 1 小时后重试", "network_error": "连接失败 · 等待下次查询",
           "polling_paused": "非查询时段 · 工作日 09:00–22:00 查询",
-          "polling_wait": "等待下次查询 · 每 30 分钟一次",
+          "polling_wait": "等待下次查询 · 每 10 分钟一次",
           "cli_error": "客户端额度读取失败 · 请在原 Agent 查看状态",
           "invalid_response": "额度响应异常", "no_quota": "服务未返回可读取额度",
           "no_balance_field": "服务未返回余额", "account_mismatch": "账号不匹配 · 已停止展示",
@@ -1501,7 +1501,7 @@ def render(rows, now=None):
     print("退出 | bash=/usr/bin/osascript param1=-e param2=" + shlex.quote('quit app "SwiftBar"') + " terminal=false" + primary)
     if any(row.get("cache_error") for row in rows):
         print("缓存保存失败 · 当前额度已读取 | size=11" + warning)
-    print("自动查询：工作日 09:00–22:00 · 每 30 分钟查询 | size=11" + secondary)
+    print("自动查询：工作日 09:00–22:00 · 每 10 分钟查询 | size=11" + secondary)
     print(datetime.fromtimestamp(now).strftime("菜单更新于 %H:%M:%S") + " | size=11" + secondary)
 
 

@@ -948,7 +948,7 @@ struct QuotaPopoverView: View {
 
     private var footerBar: some View {
         HStack(spacing: 8) {
-            Text("工作日 09:00–22:00 · 30m 同步")
+            Text("工作日 09:00–22:00 · 10m 同步")
                 .font(.system(size: 10.5))
                 .foregroundStyle(theme.tertiaryText)
                 .monospacedDigit()
@@ -1040,9 +1040,9 @@ struct QuotaPopoverView: View {
     }
 
     private func isOutOfSync(_ source: QuotaSource) -> Bool {
-        // Only flag genuinely outdated sources that missed an entire 30m cycle (> 40 min behind).
+        // Only flag genuinely outdated sources that missed an entire 10m cycle (> 20 min behind).
         guard let fetched = source.fetchedAt, let latest = sync.latestFetchedAt else { return false }
-        return abs(latest.timeIntervalSince1970 - fetched) > 2400
+        return abs(latest.timeIntervalSince1970 - fetched) > 1200
     }
 
     @ViewBuilder

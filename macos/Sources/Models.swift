@@ -213,7 +213,7 @@ enum QuotaFormatter {
         "rate_limited": "查询限频 · 至少 1 小时后重试",
         "network_error": "连接失败 · 等待下次查询",
         "polling_paused": "非查询时段 · 工作日 09:00–22:00 查询",
-        "polling_wait": "等待下次查询 · 每 30 分钟一次",
+        "polling_wait": "等待下次查询 · 每 10 分钟一次",
         "cli_error": "客户端额度读取失败 · 请在原 Agent 查看状态",
         "invalid_response": "额度响应异常",
         "no_quota": "服务未返回可读取额度",

@@ -40,20 +40,20 @@ class PollingContracts(unittest.TestCase):
             with self.subTest(day=day, hour=hour, minute=minute):
                 self.assertEqual(self.mod.polling_active(datetime(2026, 11, day, hour, minute).timestamp()), expected)
 
-    def test_scheduled_refresh_and_restart_share_thirty_minute_budget(self):
+    def test_scheduled_refresh_and_restart_share_ten_minute_budget(self):
         with patch.object(self.mod, 'discover_sources', return_value=[self.item]), patch.object(
                 self.mod, 'fetch_source', return_value={'remaining': 42, 'unit': 'USD'}) as fetch:
             self.collect(self.now)
-            row = self.collect(self.now + 1799)[0]
+            row = self.collect(self.now + 599)[0]
             self.assertEqual(fetch.call_count, 1)
             self.assertEqual(row['remaining'], 42)
             self.assertEqual(row['fetched_at'], self.now)
-            self.collect(self.now + 1800)
+            self.collect(self.now + 600)
             self.assertEqual(fetch.call_count, 2)
         # The budget is in the private cache, independent of module lifetime.
         other = load_plugin()
         other.CACHE_FILE = self.mod.CACHE_FILE
-        with patch.object(other, 'discover_sources', return_value=[self.item]), patch.object(other, 'fetch_source') as fetch, patch.object(other.time, 'time', return_value=self.now + 1801):
+        with patch.object(other, 'discover_sources', return_value=[self.item]), patch.object(other, 'fetch_source') as fetch, patch.object(other.time, 'time', return_value=self.now + 601):
             other.collect()
             fetch.assert_not_called()
 
@@ -69,7 +69,7 @@ class PollingContracts(unittest.TestCase):
                     self.mod.main()
                     self.assertEqual(fetch.call_count, 1)
 
-    def test_cli_refresh_queries_again_before_thirty_minutes(self):
+    def test_cli_refresh_queries_again_before_ten_minutes(self):
         with patch.object(self.mod, 'discover_sources', return_value=[self.item]), patch.object(
                 self.mod, 'fetch_source', return_value={'remaining': 42, 'unit': 'USD'}) as fetch:
             self.collect(self.now)
@@ -100,9 +100,9 @@ class PollingContracts(unittest.TestCase):
                 self.mod, 'fetch_source', return_value={'remaining': 42, 'unit': 'USD'}) as fetch:
             self.collect(self.now)
             self.collect(self.now + 60, manual=True)
-            self.collect(self.now + 1800)
+            self.collect(self.now + 600)
             self.assertEqual(fetch.call_count, 2)
-            self.collect(self.now + 1860)
+            self.collect(self.now + 660)
             self.assertEqual(fetch.call_count, 3)
 
     def test_manual_refresh_keeps_each_sources_rate_limit_cooldown(self):
@@ -123,7 +123,7 @@ class PollingContracts(unittest.TestCase):
             self.collect(outside + 3600, manual=True)
             self.assertEqual(fetch.call_count, 5)
 
-    def test_menu_refresh_spawns_background_query_before_thirty_minutes(self):
+    def test_menu_refresh_spawns_background_query_before_ten_minutes(self):
         with patch.object(self.mod, 'discover_sources', return_value=[self.item]), patch.object(
                 self.mod, 'fetch_source', return_value={'remaining': 42, 'unit': 'USD'}) as fetch:
             self.collect(self.now)
@@ -136,7 +136,7 @@ class PollingContracts(unittest.TestCase):
             # 点击立即返回，不在菜单渲染里阻塞查询
             spawn.assert_called_once()
             self.assertEqual(fetch.call_count, 1)
-            # 后台刷新在新一轮里真正查询，不受 30 分钟间隔限制
+            # 后台刷新在新一轮里真正查询，不受 10 分钟间隔限制
             self.collect(self.now + 61, manual=True)
             self.assertEqual(fetch.call_count, 2)
 
@@ -199,7 +199,7 @@ class PollingContracts(unittest.TestCase):
             self.assertNotIn('remaining', row)
             self.collect(self.now + 120)
             self.assertEqual(fetch.call_count, 1)
-            self.collect(self.now + 1860)
+            self.collect(self.now + 660)
             self.assertEqual(fetch.call_count, 2)
 
     def test_failure_cache_does_not_reappear_after_one_hour_during_cooldown(self):
@@ -227,7 +227,7 @@ class PollingContracts(unittest.TestCase):
             self.mod.render([dict(kind='balance', title='API', remaining=42, unit='USD', cached=True, fetched_at=self.now)], self.now + 300)
         menu = output.getvalue()
         self.assertIn('11-09 10:00 数据', menu)
-        self.assertIn('每 30 分钟查询', menu)
+        self.assertIn('每 10 分钟查询', menu)
         self.assertIn('工作日 09:00–22:00', menu)
         self.assertNotIn('每 5 分钟刷新', menu)
 
