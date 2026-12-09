@@ -262,6 +262,63 @@ func testErrorPausedStoppedAndExpiredHandling() throws {
     let errSummary = QuotaFormatter.globalSyncSummary(sources: payload.sources, isRefreshing: false, loadError: "查询超时", now: now)
     expectEqual(errSummary.severity, .warning, "load error surfaced")
     expect(errSummary.text.contains("查询超时"), "load error text preserved")
+
+    // Verify soft stale error vs hard empty error classification and header summary
+    let mixedJSON = """
+    {
+      "version": "2.1.0",
+      "sources": [
+        {
+          "kind": "balance",
+          "title": "Codex API",
+          "remaining": 179.42,
+          "limit": 400.0,
+          "unit": "USD",
+          "fetched_at": 2000.0
+        },
+        {
+          "kind": "openai_costs",
+          "title": "OpenAI API（个人）",
+          "remaining": 98.59,
+          "limit": 100.0,
+          "spent": 78.41,
+          "unit": "USD",
+          "error": "network_error",
+          "stale": true,
+          "fetched_at": 1500.0
+        },
+        {
+          "kind": "codex",
+          "title": "Codex 订阅",
+          "workspace": "个人空间",
+          "windows": [{"name": "每周", "remaining": 2.0, "reset": 9999.0}],
+          "error": "network_error",
+          "stale": true,
+          "fetched_at": 1500.0
+        },
+        {
+          "kind": "kimi",
+          "title": "Kimi Code 订阅",
+          "windows": [],
+          "error": "token_expired"
+        }
+      ]
+    }
+    """
+    let mixed = try JSONDecoder().decode(QuotaPayload.self, from: Data(mixedJSON.utf8))
+    expect(!mixed.sources[0].isSoftStaleError && !mixed.sources[0].isHardError, "healthy source has no error")
+    expect(mixed.sources[1].isSoftStaleError && !mixed.sources[1].isHardError, "stale source with balance is soft error")
+    expect(mixed.sources[2].isSoftStaleError && !mixed.sources[2].isHardError, "stale source with windows is soft error")
+    expect(!mixed.sources[3].isSoftStaleError && mixed.sources[3].isHardError, "empty expired source is hard error")
+
+    let staleOnly = QuotaFormatter.globalSyncSummary(sources: Array(mixed.sources.prefix(3)), isRefreshing: false, loadError: nil, now: Date(timeIntervalSince1970: 2100.0))
+    expectEqual(staleOnly.severity, .warning, "stale sources mark header warning")
+    expect(staleOnly.text.contains("2 项沿用旧数据"), "header summarizes stale count")
+    expect((staleOnly.detailTooltip ?? "").contains("OpenAI API"), "header tooltip lists affected sources")
+
+    let mixedSummary = QuotaFormatter.globalSyncSummary(sources: mixed.sources, isRefreshing: false, loadError: nil, now: Date(timeIntervalSince1970: 2100.0))
+    expectEqual(mixedSummary.severity, .warning, "mixed errors mark header warning")
+    expect(mixedSummary.text.contains("3 项异常"), "header summarizes total abnormal count")
 }
 
 func testSeverityThresholds() {

@@ -10,7 +10,7 @@
 import base64
 import fcntl
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import getpass
 import hashlib
@@ -31,7 +31,7 @@ from urllib.parse import urlsplit, urlencode
 import urllib.request
 import warnings
 
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 POLL_INTERVAL = 30 * 60
 RATE_LIMIT_INTERVAL = 60 * 60
 CLI_TIMEOUT = 25
@@ -39,6 +39,8 @@ CONFIG_FILE = Path.home() / ".config/cc-token/config.json"
 CACHE_FILE = CONFIG_FILE.parent / "quota-cache.json"
 DEFAULTS = {"balance_endpoint": {}, "balance_endpoints": [], "codex_homes": [], "grok_homes": [], "kimi": {}, "gemini": {}, "openai": {}}
 GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
+GROK_DEFAULT_ISSUER = "https://auth.x.ai"
+GROK_TOKEN_PATH = "/oauth2/token"
 GROK_HEADERS = {
     "X-XAI-Token-Auth": "xai-grok-cli",
     "x-grok-client-version": "0.2.93",
@@ -165,6 +167,9 @@ def http_json(url, key, body=None, headers=None, prefer_system_proxy=False):
             return data
         if code in ("400", "404"):
             raise QuotaError("unsupported_endpoint")
+        if result.returncode == 35 and body is None:
+            # macOS LibreSSL 3.3.6 can fail TLS handshakes through local proxies; retry via Python OpenSSL TLS 1.3.
+            return http_json_tls13(url, key, headers=headers, prefer_system_proxy=True)
     raise QuotaError("network_error")
 
 
@@ -174,7 +179,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def http_json_tls13(url, key, headers=None, prefer_system_proxy=True):
-    """HTTPS-only JSON GET using Python's OpenSSL (TLS 1.3), never following redirects."""
+    """HTTPS-only JSON GET using Python's OpenSSL (TLS 1.2+ with TLS 1.3 negotiation), never following redirects."""
     parsed = urlsplit(url)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
         raise QuotaError("https_required")
@@ -183,11 +188,14 @@ def http_json_tls13(url, key, headers=None, prefer_system_proxy=True):
     if any("\r" in str(v) or "\n" in str(v) for v in fields.values()):
         raise QuotaError("invalid_credentials")
     initial_proxy = _detect_macos_proxy() if prefer_system_proxy else None
-    proxies = [initial_proxy] if initial_proxy else [None, _detect_macos_proxy()]
+    proxies = [initial_proxy, initial_proxy] if initial_proxy else [None, _detect_macos_proxy()]
     ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     for index, proxy in enumerate(proxies):
         if index > 0 and not proxy:
             break
+        if index > 0 and initial_proxy:
+            time.sleep(0.3)
         handler = urllib.request.ProxyHandler({"https": proxy} if proxy else {})
         opener = urllib.request.build_opener(handler, urllib.request.HTTPSHandler(context=ctx), _NoRedirectHandler())
         req = urllib.request.Request(url, headers=fields, method="GET")
@@ -203,6 +211,58 @@ def http_json_tls13(url, key, headers=None, prefer_system_proxy=True):
             if code.startswith("3"):
                 raise QuotaError("redirect_refused") from None
             if code in ("400", "404"):
+                raise QuotaError("unsupported_endpoint") from None
+            continue
+        except (URLError, OSError, TimeoutError, ssl.SSLError):
+            continue
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            raise QuotaError("invalid_response") from None
+        if not isinstance(data, dict):
+            raise QuotaError("invalid_response")
+        return data
+    raise QuotaError("network_error")
+
+
+def _http_form_tls13(url, form_data, headers=None, prefer_system_proxy=True):
+    """HTTPS-only form-urlencoded POST using Python's OpenSSL (TLS 1.2+/1.3), never following redirects."""
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise QuotaError("https_required")
+    fields = {"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"}
+    fields.update(headers or {})
+    if any("\r" in str(v) or "\n" in str(v) for v in fields.values()):
+        raise QuotaError("invalid_credentials")
+    body = urlencode(form_data).encode("utf-8")
+    initial_proxy = _detect_macos_proxy() if prefer_system_proxy else None
+    proxies = [initial_proxy, initial_proxy] if initial_proxy else [None, _detect_macos_proxy()]
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    for index, proxy in enumerate(proxies):
+        if index > 0 and not proxy:
+            break
+        if index > 0 and initial_proxy:
+            time.sleep(0.3)
+        handler = urllib.request.ProxyHandler({"https": proxy} if proxy else {})
+        opener = urllib.request.build_opener(handler, urllib.request.HTTPSHandler(context=ctx), _NoRedirectHandler())
+        req = urllib.request.Request(url, data=body, headers=fields, method="POST")
+        try:
+            with opener.open(req, timeout=8) as resp:
+                raw = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+        except QuotaError:
+            raise
+        except HTTPError as exc:
+            code = str(exc.code)
+            if code in ("400", "401"):
+                raise QuotaError("token_expired") from None
+            if code == "403":
+                raise QuotaError("access_denied") from None
+            if code == "429":
+                raise QuotaError("rate_limited") from None
+            if code.startswith("3"):
+                raise QuotaError("redirect_refused") from None
+            if code == "404":
                 raise QuotaError("unsupported_endpoint") from None
             continue
         except (URLError, OSError, TimeoutError, ssl.SSLError):
@@ -516,7 +576,7 @@ def parse_grok(data, default_plan=""):
 
 
 def grok_sources():
-    """Read-only discovery of local Grok CLI / CodexRunway / Quosparr OAuth logins."""
+    """Discover local Grok CLI / CodexRunway / Quosparr OAuth logins."""
     homes = [Path.home() / ".grok"]
     configured = CFG.get("grok_homes")
     if isinstance(configured, list):
@@ -531,6 +591,7 @@ def grok_sources():
             if identifier and Path(identifier).name == identifier and identifier not in (".", ".."):
                 files.append(registry_dir / identifier / "auth.json")
     found = {}
+    targets_by_key = {}
     for path in files:
         auth = read_json(path)
         if not auth:
@@ -550,17 +611,101 @@ def grok_sources():
         email = str(obj.get("email") or "").strip()
         user_id = str(obj.get("user_id") or obj.get("principal_id") or "").strip()
         team_id = str(obj.get("team_id") or "").strip()
-        issuer = str(obj.get("oidc_issuer") or "https://auth.x.ai").strip().casefold()
-        dedup_key = "|".join([issuer, (user_id or email).casefold(), (team_id or "personal").casefold()]) if (user_id or email) else fingerprint(key)
+        issuer = str(obj.get("oidc_issuer") or GROK_DEFAULT_ISSUER).strip()
+        client_id = str(obj.get("oidc_client_id") or "").strip()
+        if not client_id and "::" in selected:
+            client_id = selected.split("::", 1)[1].strip()
+        refresh_token = str(obj.get("refresh_token") or "").strip()
+        dedup_key = "|".join([issuer.casefold(), (user_id or email).casefold(), (team_id or "personal").casefold()]) if (user_id or email) else fingerprint(key)
         jwt = claims(key)
         expiry = timestamp(obj.get("expires_at")) or timestamp(jwt.get("exp"))
         jwt_plan = grok_tier_name(jwt.get("tier"))
+        target = (str(path.resolve()), selected)
+        targets = targets_by_key.setdefault(dedup_key, [])
+        if target not in targets:
+            targets.append(target)
         item = source("grok", "Grok 订阅", key, GROK_BILLING_URL,
+                      cache_key=dedup_key,
                       account_id=dedup_key, account=masked_email(email),
-                      expiry=expiry, default_plan=jwt_plan)
-        if dedup_key not in found or (item["expiry"] or 0) > (found[dedup_key]["expiry"] or 0):
+                      expiry=expiry, default_plan=jwt_plan,
+                      refresh_token=refresh_token, oidc_issuer=issuer,
+                      oidc_client_id=client_id, auth_targets=targets)
+        prev = found.get(dedup_key)
+        if prev is None or (item["expiry"] or 0) > (prev["expiry"] or 0) or (
+                (item["expiry"] or 0) == (prev["expiry"] or 0) and refresh_token and not prev.get("refresh_token")):
             found[dedup_key] = item
+    for dedup_key, item in found.items():
+        item["auth_targets"] = targets_by_key.get(dedup_key, [])
     return list(found.values())
+
+
+def _persist_grok_auth(auth_targets, access_token, refresh_token, expires_at):
+    for path_str, scope_key in auth_targets:
+        path = Path(path_str)
+        if not path.is_file():
+            continue
+        lock_path = path.with_name(path.name + ".commit.lock")
+        lock_handle = None
+        try:
+            if lock_path.exists():
+                lock_handle = lock_path.open("a")
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+            data = read_json(path)
+            entry = data.get(scope_key)
+            if not isinstance(entry, dict):
+                continue
+            entry["key"] = access_token
+            if refresh_token:
+                entry["refresh_token"] = refresh_token
+            if expires_at:
+                entry["expires_at"] = expires_at
+            write_json(path, data)
+        except (OSError, ValueError, TypeError):
+            continue
+        finally:
+            if lock_handle is not None:
+                try:
+                    lock_handle.close()
+                except OSError:
+                    pass
+
+
+def _refresh_grok_token(item):
+    refresh_token = str(item.get("refresh_token") or "").strip()
+    client_id = str(item.get("oidc_client_id") or "").strip()
+    if not refresh_token or not client_id:
+        raise QuotaError("token_expired")
+    issuer = str(item.get("oidc_issuer") or GROK_DEFAULT_ISSUER).strip().rstrip("/")
+    parsed_issuer = urlsplit(issuer)
+    # Never send a refresh token to an issuer injected via local auth files.
+    if parsed_issuer.scheme != "https" or parsed_issuer.hostname != "auth.x.ai":
+        raise QuotaError("token_expired")
+    token_url = issuer + GROK_TOKEN_PATH
+    data = _http_form_tls13(
+        token_url,
+        {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": client_id,
+        },
+        prefer_system_proxy=True,
+    )
+    new_access = str(data.get("access_token") or "").strip()
+    if not new_access:
+        raise QuotaError("invalid_response")
+    new_refresh = str(data.get("refresh_token") or "").strip() or refresh_token
+    jwt = claims(new_access)
+    expires_in = number(data.get("expires_in"))
+    new_expiry = (time.time() + expires_in) if (expires_in is not None and expires_in > 0) else timestamp(jwt.get("exp"))
+    expires_at = datetime.fromtimestamp(new_expiry, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if new_expiry else None
+    item["key"] = new_access
+    item["refresh_token"] = new_refresh
+    item["expiry"] = new_expiry
+    jwt_plan = grok_tier_name(jwt.get("tier"))
+    if jwt_plan:
+        item["default_plan"] = jwt_plan
+    _persist_grok_auth(item.get("auth_targets") or [], new_access, new_refresh, expires_at)
+    return new_access
 
 
 def parse_gemini(data):
@@ -592,8 +737,9 @@ def parse_gemini(data):
 
 
 def source(kind, title, key="", url="", **extra):
+    cache_key = extra.pop("cache_key", key)
     return dict(kind=kind, title=text(title), key=key, url=url,
-                cache_id=fingerprint(kind, url, key, extra.get("account_id", ""), extra.get("antigravity", False)), **extra)
+                cache_id=fingerprint(kind, url, cache_key, extra.get("account_id", ""), extra.get("antigravity", False)), **extra)
 
 
 def openai_options():
@@ -962,6 +1108,20 @@ def fetch_source(item):
         raise QuotaError("not_configured")
     if item["kind"] == "openai_costs":
         return fetch_openai_costs(item)
+    if item["kind"] == "grok":
+        refreshed = False
+        if item.get("expiry") is not None and item["expiry"] <= time.time() + 30:
+            _refresh_grok_token(item)
+            refreshed = True
+        try:
+            payload = http_json_tls13(item["url"], item["key"], headers=GROK_HEADERS, prefer_system_proxy=True)
+        except QuotaError as exc:
+            if str(exc) == "auth_error" and not refreshed and item.get("refresh_token") and item.get("oidc_client_id"):
+                _refresh_grok_token(item)
+                payload = http_json_tls13(item["url"], item["key"], headers=GROK_HEADERS, prefer_system_proxy=True)
+            else:
+                raise
+        return parse_grok(payload, default_plan=item.get("default_plan", ""))
     if item.get("expiry") is not None and item["expiry"] <= time.time() + 30:
         raise QuotaError("token_expired")
     if item["kind"] == "balance":
@@ -974,11 +1134,6 @@ def fetch_source(item):
         return parse_codex(http_json(item["url"], item["key"], headers=headers), item.get("account_id", ""))
     if item["kind"] == "kimi":
         return parse_kimi(http_json(item["url"], item["key"]))
-    if item["kind"] == "grok":
-        return parse_grok(
-            http_json_tls13(item["url"], item["key"], headers=GROK_HEADERS, prefer_system_proxy=True),
-            default_plan=item.get("default_plan", ""),
-        )
     assist = http_json(item["url"] + "loadCodeAssist", item["key"], {"metadata": {"ideType": "ANTIGRAVITY", "pluginType": "GEMINI"}})
     tier = assist.get("paidTier") or assist.get("currentTier") or {}
     tier = tier if isinstance(tier, dict) else {}

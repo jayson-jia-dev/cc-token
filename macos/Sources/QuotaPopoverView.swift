@@ -8,6 +8,29 @@ struct ContentHeightPreferenceKey: PreferenceKey {
     }
 }
 
+/// Caps the scrollable area to the remaining panel height while still letting the
+/// panel shrink to fit shorter content. A plain `.fixedSize` + `.frame(maxHeight:)`
+/// combination keeps the ScrollView at its ideal height, so overflowing content
+/// draws over the header/footer instead of scrolling.
+private struct CappedScrollLayout: Layout {
+    let maxHeight: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        let width = proposal.width ?? 0
+        let ideal = subview.sizeThatFits(ProposedViewSize(width: width, height: nil))
+        return CGSize(width: width, height: min(ideal.height, maxHeight))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let subview = subviews.first else { return }
+        subview.place(
+            at: bounds.origin,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
+        )
+    }
+}
+
 struct QuotaPopoverView: View {
     @ObservedObject var store: QuotaStore
     let onOpenConfig: () -> Void
@@ -108,6 +131,7 @@ struct QuotaPopoverView: View {
                         .monospacedDigit()
                         .lineLimit(1)
                 }
+                .help(sync.detailTooltip ?? "")
             }
 
             Spacer(minLength: 8)
@@ -161,11 +185,14 @@ struct QuotaPopoverView: View {
             .padding(.vertical, 9)
 
             // Allow scrolling cleanly if user has many accounts or expanded drawers.
-            ScrollView(.vertical, showsIndicators: false) {
-                stack
+            // Reserve enough room for the header, footer and dividers so the panel
+            // never exceeds maxPanelHeight once content starts scrolling.
+            CappedScrollLayout(maxHeight: Self.maxPanelHeight - 100) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    stack
+                }
+                .clipped()
             }
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxHeight: Self.maxPanelHeight - 92)
         }
     }
 
@@ -229,6 +256,11 @@ struct QuotaPopoverView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
+                    if source.isSoftStaleError {
+                        staleChip(for: source)
+                    } else if isOutOfSync(source) {
+                        outOfSyncTag(source.fetchedAt)
+                    }
                     if let pct {
                         Text(QuotaFormatter.percent(pct))
                             .font(.system(size: 11, weight: .semibold))
@@ -273,14 +305,11 @@ struct QuotaPopoverView: View {
                     }
                 }
 
-                if let err = source.error {
-                    inlineNotice(
+                if let err = source.error, !source.hasDisplayData {
+                    hardErrorBanner(
                         QuotaFormatter.errorMessage(for: err, kind: source.kind),
-                        staleTimestamp: source.isStale ? source.fetchedAt : nil,
-                        isWarning: true
+                        isNeutral: err == "polling_paused" || err == "polling_wait"
                     )
-                } else if isOutOfSync(source) {
-                    outOfSyncTag(source.fetchedAt)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -295,7 +324,7 @@ struct QuotaPopoverView: View {
         let barColor = pct.map { theme.statusColor(forPercent: $0) } ?? theme.good
         let dotColor = theme.providerColor(kind: source.kind, title: source.title)
         let rules = QuotaFormatter.openAIRules(for: source)
-        let hasDetails = !rules.isEmpty || (source.creditNote?.isEmpty == false) || source.period != nil || source.queryStopped != nil
+        let hasDetails = !rules.isEmpty || (source.creditNote?.isEmpty == false) || source.period != nil || source.queryStopped != nil || source.isSoftStaleError
 
         return Button {
             guard hasDetails else { return }
@@ -315,6 +344,10 @@ struct QuotaPopoverView: View {
 
                         if source.queryStopped != nil {
                             StatusPill(text: "已停查", color: theme.warning)
+                        } else if source.isSoftStaleError {
+                            staleChip(for: source)
+                        } else if isOutOfSync(source) {
+                            outOfSyncTag(source.fetchedAt)
                         }
 
                         Spacer(minLength: 6)
@@ -387,19 +420,23 @@ struct QuotaPopoverView: View {
                         }
                     }
 
-                    if let err = source.error {
-                        inlineNotice(
+                    if let err = source.error, !source.hasDisplayData {
+                        hardErrorBanner(
                             QuotaFormatter.errorMessage(for: err, kind: source.kind),
-                            staleTimestamp: source.isStale ? source.fetchedAt : nil,
-                            isWarning: true
+                            isNeutral: err == "polling_paused" || err == "polling_wait"
                         )
-                    } else if isOutOfSync(source) {
-                        outOfSyncTag(source.fetchedAt)
                     }
 
                     // Expandable secondary details drawer
                     if isExpanded && hasDetails {
                         VStack(alignment: .leading, spacing: 4) {
+                            if let err = source.error, source.isSoftStaleError {
+                                inlineNotice(
+                                    QuotaFormatter.errorMessage(for: err, kind: source.kind),
+                                    staleTimestamp: source.isStale ? source.fetchedAt : nil,
+                                    isWarning: true
+                                )
+                            }
                             if let stoppedMsg = QuotaFormatter.queryStoppedMessage(for: source) {
                                 HStack(spacing: 4) {
                                     Image(systemName: "pause.circle.fill")
@@ -521,6 +558,11 @@ struct QuotaPopoverView: View {
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 6)
+                        if primarySource.isSoftStaleError {
+                            staleChip(for: primarySource)
+                        } else if isOutOfSync(primarySource) {
+                            outOfSyncTag(primarySource.fetchedAt)
+                        }
                         if let plan = primarySource.displayPlan {
                             PlanBadge(text: plan, theme: theme)
                                 .padding(.trailing, 2)
@@ -544,7 +586,7 @@ struct QuotaPopoverView: View {
         .onHover { hovering in
             hoveredID = hovering ? group.id : (hoveredID == group.id ? nil : hoveredID)
         }
-        .help(isExpanded ? "点击收起精确重置时间" : "点击展开精确重置时间")
+        .help(isExpanded ? "点击收起详情" : "点击展开精确重置时间与同步详情")
     }
 
     private func workspaceBlock(_ source: QuotaSource, showExactTimes: Bool) -> some View {
@@ -562,6 +604,11 @@ struct QuotaPopoverView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
+                    if source.isSoftStaleError {
+                        staleChip(for: source)
+                    } else if isOutOfSync(source) {
+                        outOfSyncTag(source.fetchedAt)
+                    }
                     if let plan = source.displayPlan {
                         PlanBadge(text: plan, theme: theme)
                     }
@@ -585,14 +632,17 @@ struct QuotaPopoverView: View {
     @ViewBuilder
     private func subscriptionBody(_ source: QuotaSource, showExactTimes: Bool) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            if let err = source.error {
+            if let err = source.error, !source.hasDisplayData {
+                hardErrorBanner(
+                    QuotaFormatter.errorMessage(for: err, kind: source.kind),
+                    isNeutral: err == "polling_paused" || err == "polling_wait"
+                )
+            } else if showExactTimes, let err = source.error, source.isSoftStaleError {
                 inlineNotice(
                     QuotaFormatter.errorMessage(for: err, kind: source.kind),
                     staleTimestamp: source.isStale ? source.fetchedAt : nil,
                     isWarning: true
                 )
-            } else if isOutOfSync(source) {
-                outOfSyncTag(source.fetchedAt)
             }
 
             let windows = QuotaFormatter.sortedSubscriptionWindows(source.safeWindows)
@@ -777,10 +827,10 @@ struct QuotaPopoverView: View {
         let isExpanded = expandedIDs.contains(item.id)
         let isHovered = hoveredID == item.id
         let dotColor = theme.providerColor(kind: source.kind, title: source.title)
-        let hasResetInfo = badges.contains { $0.reset != nil }
+        let hasExpandableInfo = badges.contains { $0.reset != nil } || source.isSoftStaleError
 
         return Button {
-            guard hasResetInfo else { return }
+            guard hasExpandableInfo else { return }
             withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
                 toggleExpanded(item.id)
             }
@@ -792,6 +842,12 @@ struct QuotaPopoverView: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+
+                    if source.isSoftStaleError {
+                        staleChip(for: source)
+                    } else if isOutOfSync(source) {
+                        outOfSyncTag(source.fetchedAt)
+                    }
 
                     Spacer(minLength: 6)
 
@@ -814,26 +870,33 @@ struct QuotaPopoverView: View {
                     .padding(.leading, 12)
                 }
 
-                if let err = source.error {
-                    inlineNotice(
+                if let err = source.error, !source.hasDisplayData {
+                    hardErrorBanner(
                         QuotaFormatter.errorMessage(for: err, kind: source.kind),
-                        staleTimestamp: source.isStale ? source.fetchedAt : nil,
-                        isWarning: true
+                        isNeutral: err == "polling_paused" || err == "polling_wait"
                     )
                     .padding(.leading, 12)
-                } else if isOutOfSync(source) {
-                    outOfSyncTag(source.fetchedAt)
-                        .padding(.leading, 12)
                 }
 
-                if isExpanded && hasResetInfo {
-                    HStack(spacing: 10) {
-                        ForEach(badges) { badge in
-                            if let reset = badge.reset {
-                                Text("\(badge.shortLabel) \(QuotaFormatter.compactResetLabel(reset, now: store.now)) (\(QuotaFormatter.exactResetDate(reset) ?? ""))")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(theme.tertiaryText)
-                                    .monospacedDigit()
+                if isExpanded && hasExpandableInfo {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let err = source.error, source.isSoftStaleError {
+                            inlineNotice(
+                                QuotaFormatter.errorMessage(for: err, kind: source.kind),
+                                staleTimestamp: source.isStale ? source.fetchedAt : nil,
+                                isWarning: true
+                            )
+                        }
+                        if badges.contains(where: { $0.reset != nil }) {
+                            HStack(spacing: 10) {
+                                ForEach(badges) { badge in
+                                    if let reset = badge.reset {
+                                        Text("\(badge.shortLabel) \(QuotaFormatter.compactResetLabel(reset, now: store.now)) (\(QuotaFormatter.exactResetDate(reset) ?? ""))")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(theme.tertiaryText)
+                                            .monospacedDigit()
+                                    }
+                                }
                             }
                         }
                     }
@@ -844,14 +907,14 @@ struct QuotaPopoverView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(hasResetInfo && isHovered ? theme.drawerBackground : Color.clear)
+            .background(hasExpandableInfo && isHovered ? theme.drawerBackground : Color.clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovering in
             hoveredID = hovering ? item.id : (hoveredID == item.id ? nil : hoveredID)
         }
-        .help(hasResetInfo ? "点击查看 Gemini 周期重置时间" : "")
+        .help(hasExpandableInfo ? "点击查看重置时间与同步详情" : "")
     }
 
     private func geminiBadgePill(_ badge: GeminiBadge) -> some View {
@@ -899,6 +962,66 @@ struct QuotaPopoverView: View {
 
     // MARK: - Shared Helpers
 
+    /// Compact inline amber pill placed on the header/workspace row when stale cached data is still shown.
+    /// Keeps card layout compact without inserting full-width warning lines; full reason lives in tooltip / expanded drawer.
+    private func staleChip(for source: QuotaSource) -> some View {
+        let code = source.error ?? ""
+        let reason = QuotaFormatter.shortErrorReason(for: code, kind: source.kind)
+        let fullMsg = QuotaFormatter.errorMessage(for: code, kind: source.kind)
+        let timeStr = source.fetchedAt.map { QuotaFormatter.shortTimestamp($0, relativeTo: store.now) }
+        let label = timeStr.map { "旧 · \($0)" } ?? reason
+        let tooltip = timeStr.map { "\(fullMsg)（当前展示 \($0) 旧数据）" } ?? fullMsg
+
+        return HStack(spacing: 3) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 8.5))
+            Text(label)
+                .font(.system(size: 9.5, weight: .medium))
+                .monospacedDigit()
+        }
+        .foregroundStyle(theme.warning)
+        .padding(.horizontal, 5.5)
+        .padding(.vertical, 2)
+        .background(
+            Capsule(style: .continuous)
+                .fill(theme.warning.opacity(theme.isDark ? 0.13 : 0.11))
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(theme.warning.opacity(theme.isDark ? 0.26 : 0.24), lineWidth: 0.5)
+        )
+        .help(tooltip)
+    }
+
+    /// Calm tinted callout banner used only when a source has NO displayable balance or quota window.
+    private func hardErrorBanner(_ message: String, isNeutral: Bool) -> some View {
+        let tint = isNeutral ? theme.secondaryText : theme.warning
+        let fill = isNeutral ? theme.drawerBackground : theme.warning.opacity(theme.isDark ? 0.10 : 0.08)
+        let border = isNeutral ? theme.innerDivider : theme.warning.opacity(theme.isDark ? 0.24 : 0.22)
+        let icon = isNeutral ? "clock" : "exclamationmark.circle.fill"
+
+        return HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 10))
+                .foregroundStyle(tint)
+            Text(message)
+                .font(.system(size: 10.5))
+                .foregroundStyle(isNeutral ? theme.secondaryText : .primary.opacity(0.88))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5.5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(fill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(border, lineWidth: 0.5)
+        )
+    }
+
     private func inlineNotice(_ message: String, staleTimestamp: Double?, isWarning: Bool) -> some View {
         let fullText: String = {
             if let ts = staleTimestamp {
@@ -907,7 +1030,7 @@ struct QuotaPopoverView: View {
             return message
         }()
         return HStack(spacing: 4) {
-            Image(systemName: isWarning ? "exclamationmark.triangle.fill" : "info.circle")
+            Image(systemName: isWarning ? "exclamationmark.circle.fill" : "info.circle")
                 .font(.system(size: 9.5))
             Text(fullText)
                 .font(.system(size: 10.5))
@@ -917,17 +1040,19 @@ struct QuotaPopoverView: View {
     }
 
     private func isOutOfSync(_ source: QuotaSource) -> Bool {
+        // Only flag genuinely outdated sources that missed an entire 30m cycle (> 40 min behind).
         guard let fetched = source.fetchedAt, let latest = sync.latestFetchedAt else { return false }
-        return abs(latest.timeIntervalSince1970 - fetched) > 300
+        return abs(latest.timeIntervalSince1970 - fetched) > 2400
     }
 
     @ViewBuilder
     private func outOfSyncTag(_ fetchedAt: Double?) -> some View {
         if let fetchedAt {
-            Text("\(QuotaFormatter.shortTimestamp(fetchedAt, relativeTo: store.now)) 数据")
-                .font(.system(size: 10))
+            Text(QuotaFormatter.shortTimestamp(fetchedAt, relativeTo: store.now))
+                .font(.system(size: 9.5))
                 .foregroundStyle(theme.tertiaryText)
                 .monospacedDigit()
+                .help("上次更新于 \(QuotaFormatter.shortTimestamp(fetchedAt, relativeTo: store.now))")
         }
     }
 

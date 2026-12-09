@@ -83,6 +83,24 @@ struct QuotaSource: Codable, Equatable {
     var isPaused: Bool { paused == true }
     var hasCacheError: Bool { cacheError == true }
 
+    var hasDisplayData: Bool {
+        !safeWindows.isEmpty
+            || remaining != nil
+            || spent != nil
+            || (credits ?? 0) > 0
+            || (creditNote?.isEmpty == false)
+    }
+
+    var isSoftStaleError: Bool {
+        error != nil && hasDisplayData
+    }
+
+    var isHardError: Bool {
+        guard let error else { return false }
+        if error == "polling_paused" || error == "polling_wait" { return false }
+        return !hasDisplayData
+    }
+
     var remainingPercent: Double? {
         guard let remaining, let limit, limit > 0 else { return nil }
         return max(0, min(100, (remaining * 100.0) / limit))
@@ -159,6 +177,7 @@ enum MenuBarStyle: String, CaseIterable {
 
 struct GlobalSyncSummary: Equatable {
     let text: String
+    let detailTooltip: String?
     let severity: SyncSeverity
     let latestFetchedAt: Date?
     let hasCacheError: Bool
@@ -622,6 +641,39 @@ enum QuotaFormatter {
         )
     }
 
+    static func shortErrorReason(for code: String, kind: String) -> String {
+        if kind == "openai_costs" && (code == "auth_error" || code == "access_denied") {
+            return "Admin Key 无效"
+        }
+        switch code {
+        case "network_error": return "连接失败"
+        case "rate_limited": return "查询限频"
+        case "token_expired": return "登录已过期"
+        case "auth_error": return "登录无效"
+        case "access_denied": return "无权读取"
+        case "cli_error": return "CLI 读取失败"
+        case "invalid_response": return "响应异常"
+        case "no_quota": return "无可用额度"
+        case "no_balance_field": return "未返回余额"
+        case "polling_paused": return "非查询时段"
+        case "polling_wait": return "等待查询"
+        case "not_configured": return "未配置"
+        case "not_logged_in": return "未登录"
+        case "openai_admin_key_required": return "待配 Admin Key"
+        default: return "暂不可用"
+        }
+    }
+
+    static func sourceDisplayName(_ source: QuotaSource) -> String {
+        var parts = [shortSubscriptionTitle(source.title)]
+        if let ws = source.workspace, !ws.isEmpty, source.kind == "codex" {
+            parts.append(ws)
+        } else if let acct = source.account, !acct.isEmpty {
+            parts.append(acct)
+        }
+        return parts.joined(separator: " · ")
+    }
+
     static func globalSyncSummary(
         sources: [QuotaSource],
         isRefreshing: Bool,
@@ -632,14 +684,23 @@ enum QuotaFormatter {
         let latestDate = latestTS.map { Date(timeIntervalSince1970: $0) }
         let hasCacheError = sources.contains(where: \.hasCacheError)
 
+        let issueSources = sources.filter { $0.isSoftStaleError || $0.isHardError }
+        let issueTooltip: String? = issueSources.isEmpty ? nil : issueSources.map { src in
+            let reason = shortErrorReason(for: src.error ?? "", kind: src.kind)
+            if src.isStale, let ts = src.fetchedAt {
+                return "\(sourceDisplayName(src))：\(reason)（\(shortTimestamp(ts, relativeTo: now)) 旧数据）"
+            }
+            return "\(sourceDisplayName(src))：\(reason)"
+        }.joined(separator: "\n")
+
         if isRefreshing {
             let label = latestTS.map { "刷新中 · 上次 \(shortTimestamp($0, relativeTo: now))" } ?? "正在刷新额度…"
-            return GlobalSyncSummary(text: label, severity: .refreshing, latestFetchedAt: latestDate, hasCacheError: hasCacheError)
+            return GlobalSyncSummary(text: label, detailTooltip: issueTooltip, severity: .refreshing, latestFetchedAt: latestDate, hasCacheError: hasCacheError)
         }
 
         if let loadError, !loadError.isEmpty {
             let suffix = latestTS.map { " · 保留 \(shortTimestamp($0, relativeTo: now)) 数据" } ?? ""
-            return GlobalSyncSummary(text: loadError + suffix, severity: .warning, latestFetchedAt: latestDate, hasCacheError: hasCacheError)
+            return GlobalSyncSummary(text: loadError + suffix, detailTooltip: issueTooltip, severity: .warning, latestFetchedAt: latestDate, hasCacheError: hasCacheError)
         }
 
         let anyPaused = sources.contains(where: \.isPaused)
@@ -647,27 +708,53 @@ enum QuotaFormatter {
             if let latestTS {
                 return GlobalSyncSummary(
                     text: "非查询时段 · \(shortTimestamp(latestTS, relativeTo: now)) 缓存",
+                    detailTooltip: issueTooltip,
                     severity: .paused,
                     latestFetchedAt: latestDate,
                     hasCacheError: hasCacheError
                 )
             }
-            return GlobalSyncSummary(text: "非查询时段 · 等待工作日查询", severity: .paused, latestFetchedAt: nil, hasCacheError: hasCacheError)
+            return GlobalSyncSummary(text: "非查询时段 · 等待工作日查询", detailTooltip: issueTooltip, severity: .paused, latestFetchedAt: nil, hasCacheError: hasCacheError)
         }
 
         if let latestTS {
-            let allFailed = !sources.isEmpty && sources.allSatisfy { $0.error != nil }
             let timeStr = shortTimestamp(latestTS, relativeTo: now)
-            if allFailed {
-                return GlobalSyncSummary(text: "部分异常 · \(timeStr) 数据", severity: .warning, latestFetchedAt: latestDate, hasCacheError: hasCacheError)
+            let hardCount = sources.filter(\.isHardError).count
+            let staleCount = sources.filter(\.isSoftStaleError).count
+            if hardCount > 0 && staleCount > 0 {
+                return GlobalSyncSummary(
+                    text: "\(timeStr) 同步 · \(hardCount + staleCount) 项异常",
+                    detailTooltip: issueTooltip,
+                    severity: .warning,
+                    latestFetchedAt: latestDate,
+                    hasCacheError: hasCacheError
+                )
             }
-            return GlobalSyncSummary(text: "\(timeStr) 同步", severity: .ok, latestFetchedAt: latestDate, hasCacheError: hasCacheError)
+            if hardCount > 0 {
+                return GlobalSyncSummary(
+                    text: "\(timeStr) 同步 · \(hardCount) 项读取失败",
+                    detailTooltip: issueTooltip,
+                    severity: .warning,
+                    latestFetchedAt: latestDate,
+                    hasCacheError: hasCacheError
+                )
+            }
+            if staleCount > 0 {
+                return GlobalSyncSummary(
+                    text: "\(timeStr) 同步 · \(staleCount) 项沿用旧数据",
+                    detailTooltip: issueTooltip,
+                    severity: .warning,
+                    latestFetchedAt: latestDate,
+                    hasCacheError: hasCacheError
+                )
+            }
+            return GlobalSyncSummary(text: "\(timeStr) 同步", detailTooltip: nil, severity: .ok, latestFetchedAt: latestDate, hasCacheError: hasCacheError)
         }
 
         if sources.isEmpty {
-            return GlobalSyncSummary(text: "等待加载额度…", severity: .paused, latestFetchedAt: nil, hasCacheError: hasCacheError)
+            return GlobalSyncSummary(text: "等待加载额度…", detailTooltip: nil, severity: .paused, latestFetchedAt: nil, hasCacheError: hasCacheError)
         }
-        return GlobalSyncSummary(text: "等待首次查询", severity: .paused, latestFetchedAt: nil, hasCacheError: hasCacheError)
+        return GlobalSyncSummary(text: "等待首次查询", detailTooltip: issueTooltip, severity: .paused, latestFetchedAt: nil, hasCacheError: hasCacheError)
     }
 
     static func openAIRules(for source: QuotaSource) -> [String] {

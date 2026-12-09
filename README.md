@@ -13,7 +13,7 @@ macOS 菜单栏里的 AI Agent 额度看板。只显示账户余额、订阅剩�
 | Codex 订阅 | 所有本机已配置账号的周期额度、重置时间、额外积分 | 默认 Codex 登录、指定 profile、CodexRunway 账号注册表 |
 | DeepSeek API | 真实余额和币种 | 官方 `/user/balance` |
 | Kimi Code 订阅 | 服务返回的 5 小时、周或月度总额度 | Kimi Code API key |
-| Grok / GrokBot 订阅 | 套餐标签、周/月包含额度剩余、重置时间与产品分项（如 GrokBot 已用占比） | 只读 `~/.grok/auth.json`、`grok_homes` 或 CodexRunway/Quosparr `grok-index.json`，调用官方 CLI `/v1/billing?format=credits`（不读浏览器 Cookie、不改写登录态） |
+| Grok / GrokBot 订阅 | 套餐标签、周/月包含额度剩余、重置时间与产品分项（如 GrokBot 已用占比） | 读取 `~/.grok/auth.json`、`grok_homes` 或 CodexRunway/Quosparr `grok-index.json`，调用官方 CLI `/v1/billing?format=credits`（不读浏览器 Cookie）；6 小时 access token 过期时自动用 `refresh_token` 向 `auth.x.ai` 续期并原子写回关联 `auth.json` |
 | Gemini / Antigravity | Gemini 分组的周期额度（忽略 Claude/GPT 分组） | 官方 `agy --print /usage`；`gemini.antigravity_profiles` 可配置多个 HOME 以显示多个账号，未配置时读当前登录；未安装 CLI 时读取本机 OAuth |
 
 Codex API 余额与 Codex 订阅分开展示。周期名称来自接口，不假设每个订阅都有 5 小时与每周两个窗口。Kimi 的月度 Code 子池与月度总池共享上限，只展示总池，避免重复计算。Gemini 网页版、Gemini CLI 与 Antigravity 使用不同额度，本看板只读取 Antigravity 本机登录。多账号：`gemini.antigravity_profiles` 为列表，每项可含 `home`（该账号的 HOME，省略表示当前登录）与可选 `name`（显示名）；看板对每个 HOME 分别运行官方 CLI 并汇总为多行。

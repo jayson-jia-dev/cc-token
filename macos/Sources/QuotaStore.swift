@@ -1,6 +1,19 @@
 import AppKit
 import Combine
+import Darwin
 import Foundation
+
+/// Resolves the current macOS user's real home directory from the system user database
+/// so launching CCQuota.app from an isolated profile shell (overridden $HOME) never breaks config discovery.
+private func realUserHomeDirectory() -> URL {
+    if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
+        let path = String(cString: dir)
+        if !path.isEmpty {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+}
 
 final class QuotaStore: ObservableObject {
     @Published private(set) var sources: [QuotaSource] = []
@@ -36,8 +49,8 @@ final class QuotaStore: ObservableObject {
 
     init(
         runner: ScriptRunner = ScriptRunner(),
-        configFileURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/cc-token/config.json"),
-        cacheFileURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/cc-token/quota-cache.json")
+        configFileURL: URL = realUserHomeDirectory().appendingPathComponent(".config/cc-token/config.json"),
+        cacheFileURL: URL = realUserHomeDirectory().appendingPathComponent(".config/cc-token/quota-cache.json")
     ) {
         self.runner = runner
         self.configFileURL = configFileURL
@@ -53,8 +66,8 @@ final class QuotaStore: ObservableObject {
     /// Convenience initializer for offscreen snapshot previews and unit tests.
     init(fixturePayload: QuotaPayload, now: Date = Date(), isRefreshing: Bool = false, loadError: String? = nil) {
         self.runner = ScriptRunner()
-        self.configFileURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/cc-token/config.json")
-        self.cacheFileURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/cc-token/quota-cache.json")
+        self.configFileURL = realUserHomeDirectory().appendingPathComponent(".config/cc-token/config.json")
+        self.cacheFileURL = realUserHomeDirectory().appendingPathComponent(".config/cc-token/quota-cache.json")
         self.menuBarStyle = .compactGrid
         self.sources = fixturePayload.sources
         self.version = fixturePayload.version
@@ -240,7 +253,7 @@ final class ScriptRunner {
            !envPath.isEmpty, fm.fileExists(atPath: envPath) {
             return envPath
         }
-        let home = fm.homeDirectoryForCurrentUser.path
+        let home = realUserHomeDirectory().path
         var candidates: [String] = []
         if let resourceURL = Bundle.main.resourceURL {
             candidates.append(resourceURL.appendingPathComponent("cc-token.5m.py").path)
@@ -279,9 +292,14 @@ final class ScriptRunner {
             }
 
             var env = ProcessInfo.processInfo.environment
+            let realHome = realUserHomeDirectory().path
+            env["HOME"] = realHome
+            for key in Array(env.keys) where key.hasPrefix("ANTIGRAVITY_") {
+                env.removeValue(forKey: key)
+            }
             // Ensure Homebrew/local tools (e.g. agy, curl) are visible even when launched from Finder/LaunchServices.
             let extraPaths = [
-                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin").path,
+                realHome + "/.local/bin",
                 "/opt/homebrew/bin",
                 "/usr/local/bin",
                 "/usr/bin",
