@@ -31,6 +31,11 @@ private struct CappedScrollLayout: Layout {
     }
 }
 
+enum PopoverTab: Hashable {
+    case quota
+    case usage
+}
+
 struct QuotaPopoverView: View {
     @ObservedObject var store: QuotaStore
     let onOpenConfig: () -> Void
@@ -40,6 +45,7 @@ struct QuotaPopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var expandedIDs: Set<String>
     @State private var hoveredID: String? = nil
+    @State private var tab: PopoverTab = .quota
 
     static let panelWidth: CGFloat = 392
     static let maxPanelHeight: CGFloat = 840
@@ -47,12 +53,14 @@ struct QuotaPopoverView: View {
     init(
         store: QuotaStore,
         initialExpandedIDs: Set<String> = [],
+        initialTab: PopoverTab = .quota,
         onOpenConfig: @escaping () -> Void,
         onQuit: @escaping () -> Void,
         onHeightChange: ((CGFloat) -> Void)? = nil
     ) {
         self.store = store
         self._expandedIDs = State(initialValue: initialExpandedIDs)
+        self._tab = State(initialValue: initialTab)
         self.onOpenConfig = onOpenConfig
         self.onQuit = onQuit
         self.onHeightChange = onHeightChange
@@ -82,10 +90,16 @@ struct QuotaPopoverView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
+            tabBar
+
             Divider()
                 .opacity(theme.isDark ? 0.25 : 0.45)
 
-            mainContent
+            if tab == .quota {
+                mainContent
+            } else {
+                usageContent
+            }
 
             Divider()
                 .opacity(theme.isDark ? 0.25 : 0.45)
@@ -158,6 +172,66 @@ struct QuotaPopoverView: View {
         case .warning: return theme.warning
         case .refreshing: return theme.accent
         default: return theme.secondaryText
+        }
+    }
+
+    private var tabBar: some View {
+        Picker("", selection: $tab) {
+            Text("额度").tag(PopoverTab.quota)
+            Text("统计").tag(PopoverTab.usage)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .padding(.horizontal, 14)
+        .padding(.bottom, 8)
+        .onChange(of: tab) { value in
+            if value == .usage {
+                store.loadUsage()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var usageContent: some View {
+        if let usage = store.usage {
+            CappedScrollLayout(maxHeight: Self.maxPanelHeight - 140) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    UsageView(
+                        payload: usage,
+                        theme: theme,
+                        now: store.now,
+                        isRefreshing: store.isLoadingUsage,
+                        onRefresh: { store.loadUsage(force: true) }
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                }
+                .clipped()
+            }
+        } else if store.isLoadingUsage {
+            VStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("首次扫描本地会话，约需 30–60 秒…")
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.secondaryText)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 26)
+        } else {
+            VStack(spacing: 8) {
+                Image(systemName: "chart.bar.xaxis")
+                    .font(.system(size: 20))
+                    .foregroundStyle(theme.tertiaryText)
+                Text(store.usageError ?? "尚未扫描用量")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(theme.secondaryText)
+                Button("开始扫描") { store.loadUsage(force: true) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
         }
     }
 

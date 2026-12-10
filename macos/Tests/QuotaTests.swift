@@ -328,6 +328,26 @@ func testSeverityThresholds() {
     expectEqual(QuotaSeverity.forPercent(25.1), .good, "25.1% is good")
 }
 
+func testUsagePayloadDecodingAndAggregation() throws {
+    let json = """
+    {"version":"2.1.2","generated_at":1796890000,"window_days":90,"sources":[
+      {"id":"codex:a","kind":"codex","name":"Codex","home":"/tmp/a","last_activity":1796890000,
+       "days":{"2026-12-09":{"input":100,"cached":20,"output":10,"reasoning":1,"total":110,"requests":2},
+               "2026-12-01":{"input":5,"cached":0,"output":1,"reasoning":0,"total":6,"requests":1}}}
+    ],"errors":[]}
+    """
+    let payload = try JSONDecoder().decode(UsagePayload.self, from: Data(json.utf8))
+    expectEqual(payload.sources.count, 1, "usage source count")
+    expectEqual(payload.windowDays, 90, "usage window")
+    let calendar = Calendar.current
+    let start = calendar.date(from: DateComponents(year: 2026, month: 12, day: 8))!
+    let counters = payload.sources[0].counters(from: start, calendar: calendar)
+    expectEqual(counters.requests, 2, "only days inside the range are summed")
+    expectEqual(counters.total, 110, "usage total inside the range")
+    expectEqual(counters.input, 100, "usage input inside the range")
+    expectEqual(UsageFormatter.compactTokens(1_500_000_000), "1.5B", "compact token formatting")
+}
+
 @main
 struct QuotaTestsRunner {
     static func main() {
@@ -338,6 +358,7 @@ struct QuotaTestsRunner {
             try testDecodeGroupingAndHeadline()
             try testErrorPausedStoppedAndExpiredHandling()
             testSeverityThresholds()
+            try testUsagePayloadDecodingAndAggregation()
         } catch {
             failed += 1
             fputs("UNEXPECTED ERROR: \(error)\n", stderr)

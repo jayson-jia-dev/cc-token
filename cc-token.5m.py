@@ -8,6 +8,7 @@
 """Read-only AI quota monitor for SwiftBar. No conversation scanning."""
 
 import base64
+import copy
 import fcntl
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -21,6 +22,7 @@ from pathlib import Path
 import shlex
 import shutil
 import signal
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -31,7 +33,7 @@ from urllib.parse import urlsplit, urlencode
 import urllib.request
 import warnings
 
-VERSION = "2.1.2"
+VERSION = "2.2.0"
 POLL_INTERVAL = 10 * 60
 RATE_LIMIT_INTERVAL = 60 * 60
 CLI_TIMEOUT = 25
@@ -1623,7 +1625,584 @@ def render_row(row, now, colors, plans, grouped=False):
         print(indent + "额外积分  0 · 服务未返回周期额度 | size=11" + primary)
 
 
+# MARK: - Local token usage statistics
+
+USAGE_CACHE_FILE = CONFIG_FILE.parent / "usage-cache.json"
+USAGE_SNAPSHOT_FILE = CONFIG_FILE.parent / "usage-snapshot.json"
+USAGE_TAIL_IDS = 64
+
+
+def _usage_empty():
+    return {"input": 0, "cached": 0, "output": 0, "reasoning": 0, "total": 0, "requests": 0}
+
+
+def _usage_prefix(path):
+    try:
+        with path.open("rb") as handle:
+            return hashlib.sha1(handle.read(4096)).hexdigest()
+    except OSError:
+        return None
+
+
+def _usage_json(raw):
+    try:
+        value = json.loads(raw)
+        return value if isinstance(value, dict) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _usage_iso_timestamp(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _usage_day(timestamp):
+    return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d") if timestamp else None
+
+
+def _usage_hourly(entry):
+    keep = {_usage_day(time.time()), _usage_day(time.time() - 86400)}
+    hourly = entry.get("hourly") if isinstance(entry.get("hourly"), dict) else {}
+    return {day: bucket for day, bucket in hourly.items() if day in keep and isinstance(bucket, list)}
+
+
+def _usage_hour_add(hourly, timestamp, total):
+    if not timestamp:
+        return
+    day = _usage_day(timestamp)
+    if not day:
+        return
+    bucket = hourly.setdefault(day, [0] * 24)
+    if len(bucket) != 24:
+        hourly[day] = bucket = [0] * 24
+    bucket[datetime.fromtimestamp(timestamp).hour] += int(total or 0)
+
+
+def _usage_add(days, cutoff_day, timestamp, input_tokens=0, cached=0, output=0, reasoning=0, total=None):
+    day = _usage_day(timestamp)
+    if not day or day < cutoff_day:
+        return
+    bucket = days.setdefault(day, _usage_empty())
+    bucket["input"] += int(input_tokens or 0)
+    bucket["cached"] += int(cached or 0)
+    bucket["output"] += int(output or 0)
+    bucket["reasoning"] += int(reasoning or 0)
+    bucket["total"] += int(total if total is not None else (input_tokens or 0) + (output or 0))
+    bucket["requests"] += 1
+
+
+def _usage_homes():
+    home = Path.home()
+    specs = []
+
+    def add(kind, name, root):
+        root = Path(root).expanduser()
+        if root.is_dir():
+            specs.append({"id": kind + ":" + str(root), "kind": kind, "name": name, "home": root})
+
+    codex_names = {
+        ".codex": "Codex",
+        ".codex-openai-account-1": "Codex-1",
+        ".codex-openai-account-2": "Codex-2",
+        ".codex-api": "Codex-API",
+        ".codex-sub2api": "Codex-sub2api",
+    }
+    codex_homes = [home / ".codex"]
+    configured = CFG.get("codex_homes")
+    if isinstance(configured, list):
+        codex_homes += [Path(p).expanduser() for p in configured if isinstance(p, str)]
+    codex_homes += sorted(home.glob(".codex-openai-account-*"))
+    codex_homes += [home / ".codex-api", home / ".codex-sub2api"]
+    for path in sorted(home.glob(".codex*")):
+        if path.is_dir() and (path / "sessions").is_dir():
+            codex_homes.append(path)
+    seen = set()
+    for path in codex_homes:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not (resolved / "sessions").is_dir():
+            continue
+        seen.add(resolved)
+        add("codex", codex_names.get(path.name, "Codex · " + path.name.removeprefix(".codex-")), resolved)
+
+    claude_homes = [home / ".claude"]
+    claude_homes += sorted(home.glob(".claude-*"))
+    seen = set()
+    for path in claude_homes:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not (resolved / "projects").is_dir():
+            continue
+        seen.add(resolved)
+        name = "Claude Code" if path.name == ".claude" else "Claude Code · " + path.name.removeprefix(".claude-")
+        add("claude", name, resolved)
+
+    add("agy", "Antigravity", home / ".gemini/antigravity-cli/brain")
+    profile_root = home / ".config/ai-config/private/agy-profiles"
+    for profile in sorted(profile_root.glob("*")):
+        add("agy", "Antigravity · " + profile.name, profile / ".gemini/antigravity-cli/brain")
+
+    unique = []
+    seen = set()
+    for spec in specs:
+        if spec["id"] not in seen:
+            seen.add(spec["id"])
+            unique.append(spec)
+    return unique
+
+
+def _usage_files(spec):
+    root = spec["home"]
+    kind = spec["kind"]
+    if kind == "codex":
+        for path in (root / "sessions").glob("**/rollout-*.jsonl"):
+            yield path
+    elif kind == "claude":
+        for path in (root / "projects").glob("**/*.jsonl"):
+            yield path
+    elif kind == "agy":
+        for path in root.glob("**/transcript.jsonl"):
+            if "transcript_full" not in path.parts:
+                yield path
+
+
+def _usage_scan_codex(path, entry, cutoff_day, sessions):
+    days = entry.setdefault("days", {})
+    session_id = entry.get("session_id") if isinstance(entry.get("session_id"), str) else ""
+    if not session_id:
+        try:
+            with path.open("rb") as head:
+                first = head.readline()
+            meta = _usage_json(first)
+            payload = meta.get("payload") if meta and isinstance(meta.get("payload"), dict) else {}
+            value = payload.get("id")
+            if isinstance(value, str) and value:
+                session_id = value
+        except OSError:
+            pass
+    if not session_id:
+        session_id = str(path)
+    model = entry.get("model") if isinstance(entry.get("model"), str) else ""
+    last_total = entry.get("last_total") if isinstance(entry.get("last_total"), dict) else None
+    offset = int(entry.get("offset") or 0)
+    state = path.stat()
+    if state.st_size == offset and entry.get("mtime") == state.st_mtime:
+        entry["mtime"] = state.st_mtime
+        return entry
+    prefix = _usage_prefix(path)
+    rewritten = entry.get("prefix") is not None and prefix is not None and entry["prefix"] != prefix
+    reset = state.st_size < offset or rewritten
+    # A rebuilt rollout may restart ordinals below the old maximum.
+    if reset:
+        days, offset, last_total = {}, 0, None
+        entry["last"] = 0
+        sessions.pop(session_id, None)
+    hourly = {} if reset else _usage_hourly(entry)
+    position = offset
+    with path.open("rb") as handle:
+        handle.seek(offset)
+        for raw in handle:
+            if not raw.endswith(b"\n"):
+                break
+            position += len(raw)
+            if b'"token_count"' in raw:
+                obj = _usage_json(raw)
+                if obj is None:
+                    continue
+                payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                if obj.get("type") == "event_msg" and payload.get("type") == "token_count":
+                    info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+                    last = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else None
+                    total = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else None
+                    if last is None and total is not None and last_total is not None:
+                        last = {key: max(0, int(total.get(key) or 0) - int(last_total.get(key) or 0))
+                                for key in set(total) | set(last_total)}
+                    ordinal = obj.get("ordinal")
+                    duplicate = isinstance(ordinal, int) and isinstance(sessions.get(session_id), int) \
+                        and ordinal <= sessions[session_id]
+                    if isinstance(last, dict) and not duplicate:
+                        input_tokens = int(last.get("input_tokens") or 0)
+                        cached = int(last.get("cached_input_tokens") or 0)
+                        output = int(last.get("output_tokens") or 0)
+                        reasoning = int(last.get("reasoning_output_tokens") or 0)
+                        timestamp = _usage_iso_timestamp(obj.get("timestamp"))
+                        # Codex input_tokens already includes cached_input_tokens
+                        # (total_tokens = input_tokens + output_tokens), so cached
+                        # is reported separately but must not be added again.
+                        _usage_add(days, cutoff_day, timestamp, input_tokens, cached, output, reasoning,
+                                   total=input_tokens + output)
+                        _usage_hour_add(hourly, timestamp, input_tokens + output)
+                        entry["last"] = max(entry.get("last") or 0, timestamp or 0)
+                    if isinstance(ordinal, int):
+                        sessions[session_id] = max(sessions.get(session_id, -1), ordinal)
+                    if total is not None:
+                        last_total = total
+            elif b'"turn_context"' in raw:
+                obj = _usage_json(raw)
+                if obj is None:
+                    continue
+                payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                value = payload.get("model")
+                if isinstance(value, str) and value.strip():
+                    model = value.strip()
+    entry["offset"] = position
+    entry["mtime"] = state.st_mtime
+    entry["prefix"] = prefix
+    entry["days"] = days
+    entry["hourly"] = hourly
+    entry["session_id"] = session_id
+    entry["model"] = model
+    entry["last_total"] = last_total
+    return entry
+
+
+def _usage_claude_family(model):
+    value = str(model or "").casefold()
+    if "deepseek" in value:
+        return "deepseek"
+    if "kimi" in value or value.startswith("k3") or value.startswith("k2"):
+        return "kimi"
+    return "claude"
+
+
+def _usage_scan_claude(path, entry, cutoff_day):
+    days = entry.setdefault("days", {})
+    family_days = entry.get("family_days") if isinstance(entry.get("family_days"), dict) else {}
+    family_last = entry.get("family_last") if isinstance(entry.get("family_last"), dict) else {}
+    offset = int(entry.get("offset") or 0)
+    state = path.stat()
+    if state.st_size == offset and entry.get("mtime") == state.st_mtime:
+        entry["mtime"] = state.st_mtime
+        return entry
+    prefix = _usage_prefix(path)
+    rewritten = entry.get("prefix") is not None and prefix is not None and entry["prefix"] != prefix
+    reset = state.st_size < offset or rewritten
+    if reset:
+        days, offset, family_days, family_last = {}, 0, {}, {}
+        entry["last"] = 0
+    hourly = {} if reset else _usage_hourly(entry)
+    family_hourly = {} if reset else (entry.get("family_hourly") if isinstance(entry.get("family_hourly"), dict) else {})
+    recent = [] if rewritten else (entry.get("recent_ids") if isinstance(entry.get("recent_ids"), list) else [])
+    position = offset
+    with path.open("rb") as handle:
+        handle.seek(offset)
+        for raw in handle:
+            if not raw.endswith(b"\n"):
+                break
+            position += len(raw)
+            if b'"usage"' not in raw:
+                continue
+            obj = _usage_json(raw)
+            if obj is None or obj.get("type") != "assistant":
+                continue
+            message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+            usage = message.get("usage")
+            if not isinstance(usage, dict):
+                continue
+            family = _usage_claude_family(message.get("model"))
+            message_id = message.get("id") or obj.get("uuid") or obj.get("requestId")
+            message_id = str(message_id) if message_id else hashlib.sha1(raw).hexdigest()
+            if message_id in recent:
+                continue
+            recent = (recent + [message_id])[-USAGE_TAIL_IDS:]
+            timestamp = _usage_iso_timestamp(obj.get("timestamp")) or state.st_mtime
+            input_tokens = int(usage.get("input_tokens") or 0)
+            cache_creation = int(usage.get("cache_creation_input_tokens") or 0)
+            cache_read = int(usage.get("cache_read_input_tokens") or 0)
+            output = int(usage.get("output_tokens") or 0)
+            details = usage.get("output_tokens_details") if isinstance(usage.get("output_tokens_details"), dict) else {}
+            reasoning = int(details.get("thinking_tokens") or 0)
+            total_input = input_tokens + cache_creation + cache_read
+            _usage_add(days, cutoff_day, timestamp, total_input, cache_read, output, reasoning,
+                       total=total_input + output)
+            _usage_add(family_days.setdefault(family, {}), cutoff_day, timestamp,
+                       total_input, cache_read, output, reasoning, total=total_input + output)
+            _usage_hour_add(hourly, timestamp, total_input + output)
+            _usage_hour_add(family_hourly.setdefault(family, {}), timestamp, total_input + output)
+            family_last[family] = max(family_last.get(family) or 0, timestamp)
+            entry["last"] = max(entry.get("last") or 0, timestamp)
+    entry["offset"] = position
+    entry["mtime"] = state.st_mtime
+    entry["prefix"] = prefix
+    entry["days"] = days
+    entry["hourly"] = hourly
+    entry["family_days"] = family_days
+    entry["family_hourly"] = family_hourly
+    entry["family_last"] = family_last
+    entry["recent_ids"] = recent
+    return entry
+
+
+def _usage_scan_agy(path, entry, cutoff_day):
+    days = entry.setdefault("days", {})
+    offset = int(entry.get("offset") or 0)
+    state = path.stat()
+    if state.st_size == offset and entry.get("mtime") == state.st_mtime:
+        entry["mtime"] = state.st_mtime
+        return entry
+    prefix = _usage_prefix(path)
+    rewritten = entry.get("prefix") is not None and prefix is not None and entry["prefix"] != prefix
+    reset = state.st_size < offset or rewritten
+    if reset:
+        days, offset = {}, 0
+        entry["last"] = 0
+    hourly = {} if reset else _usage_hourly(entry)
+    recent = [] if rewritten else (entry.get("recent_steps") if isinstance(entry.get("recent_steps"), list) else [])
+    position = offset
+    with path.open("rb") as handle:
+        handle.seek(offset)
+        for raw in handle:
+            if not raw.endswith(b"\n"):
+                break
+            position += len(raw)
+            if b'"input_tokens"' not in raw:
+                continue
+            obj = _usage_json(raw)
+            if obj is None:
+                continue
+            input_tokens = obj.get("input_tokens")
+            if isinstance(input_tokens, bool) or not isinstance(input_tokens, (int, float)):
+                continue
+            step_key = "%s:%s:%s" % (obj.get("step_index"), obj.get("source"), obj.get("type"))
+            if step_key in recent:
+                continue
+            recent = (recent + [step_key])[-USAGE_TAIL_IDS:]
+            timestamp = _usage_iso_timestamp(obj.get("created_at")) or state.st_mtime
+            cached = int(obj.get("cache_read_tokens") or 0)
+            output = int(obj.get("output_tokens") or 0)
+            total_input = int(input_tokens) + cached
+            _usage_add(days, cutoff_day, timestamp, total_input, cached, output, 0,
+                       total=total_input + output)
+            _usage_hour_add(hourly, timestamp, total_input + output)
+            entry["last"] = max(entry.get("last") or 0, timestamp)
+    entry["offset"] = position
+    entry["mtime"] = state.st_mtime
+    entry["prefix"] = prefix
+    entry["days"] = days
+    entry["hourly"] = hourly
+    entry["recent_steps"] = recent
+    return entry
+
+
+def _usage_trim(days, today):
+    for day in list(days):
+        if day > today:
+            days.pop(day, None)
+    return days
+
+
+def _usage_backfill_name(provider_id, model):
+    if provider_id == "_codex_session":
+        return "Codex"
+    if provider_id in ("codex-1", "codex-2", "codex-api"):
+        return {"codex-1": "Codex-1", "codex-2": "Codex-2", "codex-api": "Codex-API"}[provider_id]
+    if provider_id == "_agy_session":
+        return "Antigravity"
+    if provider_id == "_session":
+        family = _usage_claude_family(model)
+        return {"kimi": "Claude-1 · Kimi", "deepseek": "Claude-2 · DeepSeek"}.get(family, "Claude Code")
+    return None
+
+
+def _usage_backfill():
+    """Historical session usage archived by cc-switch before local logs began."""
+    database = Path.home() / ".cc-switch/cc-switch.db"
+    if not database.is_file():
+        return {}
+    try:
+        connection = sqlite3.connect("file:" + str(database) + "?mode=ro", uri=True, timeout=2)
+    except sqlite3.Error:
+        return {}
+    try:
+        rows = connection.execute(
+            "SELECT date, provider_id, model, request_count, input_tokens, output_tokens, "
+            "cache_read_tokens, cache_creation_tokens FROM usage_daily_rollups"
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        connection.close()
+    result = {}
+    for date, provider_id, model, requests, input_tokens, output_tokens, cache_read, cache_create in rows:
+        name = _usage_backfill_name(provider_id, model)
+        day = str(date or "")[:10]
+        if not name or not day:
+            continue
+        bucket = result.setdefault(name, {}).setdefault(day, _usage_empty())
+        input_total = int(input_tokens or 0) + int(cache_read or 0) + int(cache_create or 0)
+        output = int(output_tokens or 0)
+        bucket["input"] += input_total
+        bucket["cached"] += int(cache_read or 0)
+        bucket["output"] += output
+        bucket["total"] += input_total + output
+        bucket["requests"] += int(requests or 0)
+    return result
+
+
+def _usage_add_counters(days, day, counters):
+    bucket = days.setdefault(day, _usage_empty())
+    for key in bucket:
+        bucket[key] += int(counters.get(key) or 0)
+
+
+def _usage_merge(days, source_days):
+    for day, bucket in (source_days or {}).items():
+        if not isinstance(bucket, dict):
+            continue
+        target = days.setdefault(day, _usage_empty())
+        for key in target:
+            target[key] += int(bucket.get(key) or 0)
+
+
+def scan_usage():
+    now = time.time()
+    cutoff_day = ""
+    today = _usage_day(now)
+    cache = read_json(USAGE_CACHE_FILE)
+    if cache.get("version") == 4:
+        files = cache.get("files") if isinstance(cache.get("files"), dict) else {}
+        sessions = cache.get("sessions") if isinstance(cache.get("sessions"), dict) else {}
+    else:
+        files, sessions = {}, {}
+    sources = []
+    errors = []
+    notes = []
+    claimed = set()
+    default_codex = (Path.home() / ".codex/sessions")
+    try:
+        sub_link = Path.home() / ".codex-sub2api/sessions"
+        if sub_link.is_symlink() and sub_link.resolve() == default_codex.resolve():
+            notes.append("Codex 含 sub2api（共享同一会话日志）")
+    except OSError:
+        pass
+    for spec in _usage_homes():
+        days = {}
+        hours = [0] * 24
+        family_hours = {}
+        last = 0
+        families = {}
+        family_last = {}
+        scanners = {"codex": _usage_scan_codex, "claude": _usage_scan_claude, "agy": _usage_scan_agy}
+        scanner = scanners[spec["kind"]]
+        for path in _usage_files(spec):
+            try:
+                resolved = path.resolve()
+                state = resolved.stat()
+            except OSError:
+                continue
+            inode = (state.st_dev, state.st_ino)
+            if inode in claimed:
+                continue
+            claimed.add(inode)
+            key = str(resolved)
+            cached_entry = files.get(key) if isinstance(files.get(key), dict) else {}
+            entry = copy.deepcopy(cached_entry)
+            try:
+                if spec["kind"] == "codex":
+                    entry = scanner(resolved, entry, cutoff_day, sessions)
+                else:
+                    entry = scanner(resolved, entry, cutoff_day)
+            except (OSError, ValueError, TypeError, KeyError):
+                errors.append(spec["name"] + "：有文件读取失败")
+                continue
+            files[key] = entry
+            _usage_merge(days, entry.get("days"))
+            for day, bucket in (entry.get("hourly") or {}).items():
+                if day == today and isinstance(bucket, list):
+                    for index in range(min(24, len(bucket))):
+                        hours[index] += int(bucket[index] or 0)
+            last = max(last, int(entry.get("last") or 0))
+            if spec["kind"] == "claude":
+                for family, family_days in (entry.get("family_days") or {}).items():
+                    _usage_merge(families.setdefault(family, {}), family_days)
+                    family_last[family] = max(family_last.get(family, 0), int((entry.get("family_last") or {}).get(family) or 0))
+                for family, hmap in (entry.get("family_hourly") or {}).items():
+                    target = family_hours.setdefault(family, [0] * 24)
+                    for day, bucket in (hmap or {}).items():
+                        if day == today and isinstance(bucket, list):
+                            for index in range(min(24, len(bucket))):
+                                target[index] += int(bucket[index] or 0)
+        if spec["kind"] == "claude" and families:
+            names = {"kimi": "Claude-1 · Kimi", "deepseek": "Claude-2 · DeepSeek", "claude": "Claude Code"}
+            for family, family_days in sorted(families.items(), key=lambda item: -sum(v["total"] for v in item[1].values())):
+                sources.append({
+                    "id": spec["id"] + "#" + family,
+                    "kind": spec["kind"],
+                    "name": names.get(family, "Claude Code · " + family),
+                    "home": str(spec["home"]),
+                    "last_activity": min(family_last.get(family) or 0, now) or None,
+                    "days": _usage_trim(family_days, today),
+                    "hours": family_hours.get(family, [0] * 24),
+                })
+            continue
+        sources.append({
+            "id": spec["id"],
+            "kind": spec["kind"],
+            "name": spec["name"],
+            "home": str(spec["home"]),
+            "last_activity": min(last, now) or None,
+            "days": _usage_trim(days, today),
+            "hours": hours,
+        })
+    backfill = _usage_backfill()
+    if not backfill and isinstance(cache.get("backfill"), dict):
+        backfill = cache["backfill"]
+    backfilled = 0
+    known = {source["name"] for source in sources}
+    for source in sources:
+        rows = backfill.get(source["name"])
+        if not rows:
+            continue
+        for day, counters in rows.items():
+            if day <= today and day not in source["days"]:
+                _usage_add_counters(source["days"], day, counters)
+                backfilled += 1
+    for name, rows in backfill.items():
+        if name in known:
+            continue
+        kind = "claude" if name.startswith("Claude") else "codex" if name.startswith("Codex") else "agy"
+        days = {day: counters for day, counters in rows.items() if day <= today}
+        if days:
+            sources.append({"id": "backfill:" + name, "kind": kind, "name": name,
+                            "home": "cc-switch", "last_activity": None, "days": days,
+                            "hours": [0] * 24})
+            backfilled += len(days)
+    if backfilled:
+        notes.append("本地日志未覆盖的历史由 cc-switch 归档补齐")
+    write_json(USAGE_CACHE_FILE, {"version": 4, "generated_at": now, "files": files,
+                                  "sessions": sessions, "backfill": backfill})
+    result = {
+        "version": VERSION,
+        "generated_at": now,
+        "window_days": None,
+        "sources": sources,
+        "errors": errors,
+        "notes": notes,
+    }
+    write_json(USAGE_SNAPSHOT_FILE, result)
+    return result
+
+
 def main():
+    if "--usage-cached" in sys.argv:
+        snapshot = read_json(USAGE_SNAPSHOT_FILE)
+        if not snapshot.get("sources"):
+            snapshot = {"version": VERSION, "generated_at": 0, "window_days": None,
+                        "sources": [], "errors": [], "notes": []}
+        print(json.dumps(snapshot, ensure_ascii=False, allow_nan=False, indent=2))
+        return 0
+    if "--usage-json" in sys.argv:
+        print(json.dumps(scan_usage(), ensure_ascii=False, allow_nan=False, indent=2))
+        return 0
     if "--set-openai-admin-key" in sys.argv:
         try:
             configure_openai_admin_key()

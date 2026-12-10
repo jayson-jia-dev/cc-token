@@ -758,6 +758,7 @@ enum QuotaFormatter {
     }
 
     static func openAIRules(for source: QuotaSource) -> [String] {
+
         var rules: [String] = []
         if let day = source.grantDay, let monthly = source.monthlyCreditUSD, day > 0, monthly > 0 {
             rules.append("每月 \(cleanNumber(day)) 日发放 $\(cleanNumber(monthly))")
@@ -772,5 +773,130 @@ enum QuotaFormatter {
             rules.append("新额度到账后自动恢复")
         }
         return rules
+    }
+}
+
+// MARK: - Local token usage statistics
+
+struct UsagePayload: Codable, Equatable {
+    let version: String
+    let generatedAt: Double
+    let windowDays: Int?
+    let sources: [UsageSource]
+    let errors: [String]?
+    let notes: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case version, sources, errors, notes
+        case generatedAt = "generated_at"
+        case windowDays = "window_days"
+    }
+}
+
+struct UsageSource: Codable, Equatable, Identifiable {
+    let id: String
+    let kind: String
+    let name: String
+    let home: String
+    let lastActivity: Double?
+    let days: [String: UsageCounters]
+    let hours: [Int]?
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, name, home, days, hours
+        case lastActivity = "last_activity"
+    }
+
+    func counters(fromDay start: Int, toDay end: Int) -> UsageCounters {
+        var total = UsageCounters()
+        for (day, counters) in days {
+            guard let number = UsageDay.number(day), number >= start, number <= end else { continue }
+            total = total + counters
+        }
+        return total
+    }
+
+    func counters(from start: Date, to end: Date = Date(), calendar: Calendar = .current) -> UsageCounters {
+        counters(fromDay: UsageDay.number(start, calendar: calendar) ?? 0,
+                 toDay: UsageDay.number(end, calendar: calendar) ?? Int.max)
+    }
+}
+
+struct UsageCounters: Codable, Equatable {
+    var input: Int
+    var cached: Int
+    var output: Int
+    var reasoning: Int
+    var total: Int
+    var requests: Int
+
+    init(input: Int = 0, cached: Int = 0, output: Int = 0, reasoning: Int = 0, total: Int = 0, requests: Int = 0) {
+        self.input = input
+        self.cached = cached
+        self.output = output
+        self.reasoning = reasoning
+        self.total = total
+        self.requests = requests
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        input = (try? container.decode(Int.self, forKey: .input)) ?? 0
+        cached = (try? container.decode(Int.self, forKey: .cached)) ?? 0
+        output = (try? container.decode(Int.self, forKey: .output)) ?? 0
+        reasoning = (try? container.decode(Int.self, forKey: .reasoning)) ?? 0
+        total = (try? container.decode(Int.self, forKey: .total)) ?? (input + output)
+        requests = (try? container.decode(Int.self, forKey: .requests)) ?? 0
+    }
+
+    static func + (lhs: UsageCounters, rhs: UsageCounters) -> UsageCounters {
+        UsageCounters(input: lhs.input + rhs.input,
+                      cached: lhs.cached + rhs.cached,
+                      output: lhs.output + rhs.output,
+                      reasoning: lhs.reasoning + rhs.reasoning,
+                      total: lhs.total + rhs.total,
+                      requests: lhs.requests + rhs.requests)
+    }
+}
+
+enum UsageDay {
+    static func number(_ value: String) -> Int? {
+        let parts = value.split(separator: "-")
+        guard parts.count == 3,
+              let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]) else {
+            return nil
+        }
+        return year * 10000 + month * 100 + day
+    }
+
+    static func number(_ date: Date, calendar: Calendar = .current) -> Int? {
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        guard let year = parts.year, let month = parts.month, let day = parts.day else { return nil }
+        return year * 10000 + month * 100 + day
+    }
+
+    static func label(_ value: Int) -> String {
+        String(format: "%02d-%02d", (value / 100) % 100, value % 100)
+    }
+
+    static func monthLabel(_ value: Int) -> String {
+        String(format: "%04d-%02d", value / 100, value % 100)
+    }
+}
+
+enum UsageFormatter {
+    static func compactTokens(_ value: Int) -> String {
+        let number = Double(max(0, value))
+        if number >= 1_000_000_000 { return String(format: "%.1fB", number / 1_000_000_000) }
+        if number >= 1_000_000 { return String(format: "%.1fM", number / 1_000_000) }
+        if number >= 1_000 { return String(format: "%.1fK", number / 1_000) }
+        return String(value)
+    }
+
+    static func compactCount(_ value: Int) -> String {
+        let number = Double(max(0, value))
+        if number >= 1_000_000 { return String(format: "%.1fM", number / 1_000_000) }
+        if number >= 1_000 { return String(format: "%.1fK", number / 1_000) }
+        return String(value)
     }
 }

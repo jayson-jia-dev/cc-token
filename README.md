@@ -1,8 +1,10 @@
 # cc-token
 
-macOS 菜单栏里的 AI Agent 额度看板。只显示账户余额、订阅剩余额度与重置时间，工作日（周一至周五）本地时间 09:00–22:00 每 10 分钟自动查询，也可点击「刷新额度」立即查询。
+macOS 菜单栏里的 AI Agent 额度看板。只显示账户余额、订阅剩余额度与重置时间，工作日（周一至周五）本地时间 09:00–22:00 每 10 分钟自动查询，也可点击「刷新额度」立即查询。面板顶部可切换到「统计」，按今天/7 天/30 天/所有查看本地会话的 token 消耗；「今天」按 24 小时分时展示。
 
 菜单全部展开，统一收进「全部额度」一屏：API 余额、订阅额度、Antigravity 依次排列，不再分区标题。Antigravity 每个账号一行，只显示 Gemini 的 5h / 每周百分比（Claude/GPT 分组不展示）；查询、缓存及账号登录状态不受展示调整影响。
+
+「统计」读取本地会话文件，自动发现所有 `~/.codex*`、`~/.claude*` 与 Antigravity profile：Codex 按 home 分列（含 sub2api 共享日志说明），Claude 按模型拆成官方 / Kimi / DeepSeek，Antigravity 按 profile 分列。增量扫描缓存位于 `~/.config/cc-token/usage-cache.json`，最近一次结果快照位于 `~/.config/cc-token/usage-snapshot.json`：打开面板先显示快照，后台每 10 分钟增量刷新。若本机有 cc-switch 的归档表，只对本地日志未覆盖的日期做历史补齐（不覆盖、不重复本地已有的日期）。不读取会话正文。
 
 ## 支持的额度
 

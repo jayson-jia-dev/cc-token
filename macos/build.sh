@@ -30,6 +30,7 @@ swiftc \
     "$SCRIPT_DIR/Sources/MenuBarRenderer.swift" \
     "$SCRIPT_DIR/Sources/DesignSystem.swift" \
     "$SCRIPT_DIR/Sources/QuotaPopoverView.swift" \
+    "$SCRIPT_DIR/Sources/UsageView.swift" \
     "$SCRIPT_DIR/Sources/CCQuotaApp.swift" \
     -o "$MACOS_DIR/$APP_NAME"
 

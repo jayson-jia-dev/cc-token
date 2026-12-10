@@ -27,7 +27,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func setupPopover() {
         popover.behavior = .transient
-        popover.animates = true
+        // Animating a content-size change while SwiftUI is laying out a tab
+        // switch can crash AppKit's resize helper; keep popover geometry still.
+        popover.animates = false
         popover.delegate = self
 
         let rootView = QuotaPopoverView(
@@ -40,10 +42,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 NSApp.terminate(nil)
             },
             onHeightChange: { [weak self] height in
-                guard let self, height > 80 else { return }
-                let target = NSSize(width: QuotaPopoverView.panelWidth, height: ceil(height))
-                if abs(self.popover.contentSize.height - target.height) > 1 {
-                    self.popover.contentSize = target
+                guard height > 80 else { return }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    let target = NSSize(width: QuotaPopoverView.panelWidth, height: ceil(height))
+                    if abs(self.popover.contentSize.height - target.height) > 1 {
+                        self.popover.contentSize = target
+                    }
                 }
             }
         )
@@ -245,7 +250,19 @@ private func runSnapshotMode(args: [String]) -> Int32 {
         }
     }
 
-    let store = QuotaStore(fixturePayload: payload, now: nowDate, isRefreshing: isRefreshing)
+    let fixtureUsage: UsagePayload? = {
+        guard let path = argValue("--usage-fixture") else { return nil }
+        do {
+            let data = try Data(contentsOf: URL(fileURLWithPath: path))
+            return try JSONDecoder().decode(UsagePayload.self, from: data)
+        } catch {
+            fputs("Failed to read usage fixture: \(error)\n", stderr)
+            return nil
+        }
+    }()
+
+    let store = QuotaStore(fixturePayload: payload, now: nowDate, isRefreshing: isRefreshing,
+                           fixtureUsage: fixtureUsage)
     let sections = store.sections
     var expanded: Set<String> = []
     if expandOpenAI || expandAll {
@@ -263,6 +280,7 @@ private func runSnapshotMode(args: [String]) -> Int32 {
     let panel = QuotaPopoverView(
         store: store,
         initialExpandedIDs: expanded,
+        initialTab: fixtureUsage == nil ? .quota : .usage,
         onOpenConfig: {},
         onQuit: {}
     )

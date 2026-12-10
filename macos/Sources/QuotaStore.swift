@@ -20,6 +20,9 @@ final class QuotaStore: ObservableObject {
     @Published private(set) var version: String = ""
     @Published private(set) var isRefreshing: Bool = false
     @Published private(set) var loadError: String? = nil
+    @Published private(set) var usage: UsagePayload? = nil
+    @Published private(set) var usageError: String? = nil
+    @Published private(set) var isLoadingUsage: Bool = false
     @Published private(set) var now: Date = Date()
     @Published var menuBarStyle: MenuBarStyle {
         didSet {
@@ -35,11 +38,15 @@ final class QuotaStore: ObservableObject {
     private let runner: ScriptRunner
     private let configFileURL: URL
     private let cacheFileURL: URL
+    private let usageCacheURL: URL
     private var lastCacheMtime: Date?
     private var scheduledTimer: Timer?
     private var countdownTimer: Timer?
     private var activeRequestID: UUID?
     private var activeMode: FetchMode?
+    private var usageRequestID: UUID?
+    private var lastUsageFetch: Date?
+    private var usageTimer: Timer?
 
     enum FetchMode {
         case cachedOnly
@@ -55,6 +62,7 @@ final class QuotaStore: ObservableObject {
         self.runner = runner
         self.configFileURL = configFileURL
         self.cacheFileURL = cacheFileURL
+        self.usageCacheURL = realUserHomeDirectory().appendingPathComponent(".config/cc-token/usage-snapshot.json")
         if let raw = UserDefaults.standard.string(forKey: Self.menuBarStyleKey),
            let saved = MenuBarStyle(rawValue: raw) {
             self.menuBarStyle = saved
@@ -64,16 +72,20 @@ final class QuotaStore: ObservableObject {
     }
 
     /// Convenience initializer for offscreen snapshot previews and unit tests.
-    init(fixturePayload: QuotaPayload, now: Date = Date(), isRefreshing: Bool = false, loadError: String? = nil) {
+    init(fixturePayload: QuotaPayload, now: Date = Date(), isRefreshing: Bool = false,
+         loadError: String? = nil, fixtureUsage: UsagePayload? = nil) {
         self.runner = ScriptRunner()
         self.configFileURL = realUserHomeDirectory().appendingPathComponent(".config/cc-token/config.json")
         self.cacheFileURL = realUserHomeDirectory().appendingPathComponent(".config/cc-token/quota-cache.json")
+        self.usageCacheURL = realUserHomeDirectory().appendingPathComponent(".config/cc-token/usage-snapshot.json")
         self.menuBarStyle = .compactGrid
         self.sources = fixturePayload.sources
         self.version = fixturePayload.version
         self.now = now
         self.isRefreshing = isRefreshing
         self.loadError = loadError
+        self.usage = fixtureUsage
+        self.lastUsageFetch = fixtureUsage == nil ? nil : now
     }
 
     var sections: DashboardSections {
@@ -102,11 +114,19 @@ final class QuotaStore: ObservableObject {
             self?.runScheduledCheck()
         }
         scheduledTimer?.tolerance = 15
+        usageTimer?.invalidate()
+        usageTimer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
+            guard let self, self.usage != nil else { return }
+            self.loadUsage(force: true)
+        }
+        usageTimer?.tolerance = 30
     }
 
     func stop() {
         scheduledTimer?.invalidate()
         scheduledTimer = nil
+        usageTimer?.invalidate()
+        usageTimer = nil
         stopCountdownTicker()
     }
 
@@ -115,6 +135,36 @@ final class QuotaStore: ObservableObject {
         startCountdownTicker()
         if let mtime = currentCacheMtime(), mtime != lastCacheMtime, !isRefreshing {
             loadCached()
+        }
+    }
+
+    func loadUsage(force: Bool = false) {
+        if usage == nil, let data = try? Data(contentsOf: usageCacheURL),
+           let cached = try? JSONDecoder().decode(UsagePayload.self, from: data),
+           cached.generatedAt > 0 {
+            usage = cached
+            lastUsageFetch = Date(timeIntervalSince1970: cached.generatedAt)
+        }
+        if isLoadingUsage { return }
+        if !force, usage != nil, let last = lastUsageFetch, Date().timeIntervalSince(last) < 600 {
+            return
+        }
+        let requestID = UUID()
+        usageRequestID = requestID
+        isLoadingUsage = true
+        runner.fetchUsage { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.usageRequestID == requestID else { return }
+                self.isLoadingUsage = false
+                switch result {
+                case .success(let payload):
+                    self.usage = payload
+                    self.usageError = nil
+                    self.lastUsageFetch = Date()
+                case .failure(let error):
+                    self.usageError = error.usageMessage
+                }
+            }
         }
     }
 
@@ -234,10 +284,21 @@ enum RunnerError: Error {
         case .invalidJSON: return "额度数据格式异常"
         }
     }
+
+    var usageMessage: String {
+        switch self {
+        case .scriptNotFound: return "未找到 cc-token.5m.py 数据脚本"
+        case .launchFailed: return "无法启动 Python 数据引擎"
+        case .timedOut: return "首次用量扫描超时"
+        case .nonZeroExit: return "用量扫描失败"
+        case .invalidJSON: return "用量数据格式异常"
+        }
+    }
 }
 
 final class ScriptRunner {
     private let queue = DispatchQueue(label: "com.cc-token.quota-runner", qos: .userInitiated)
+    private let usageQueue = DispatchQueue(label: "com.cc-token.usage-runner", qos: .utility)
     private let scriptOverride: String?
 
     init(scriptOverride: String? = nil) {
@@ -400,6 +461,123 @@ final class ScriptRunner {
             }
             do {
                 let payload = try JSONDecoder().decode(QuotaPayload.self, from: outData)
+                completion(.success(payload))
+            } catch {
+                completion(.failure(.invalidJSON))
+            }
+        }
+    }
+
+    func fetchUsage(completion: @escaping (Result<UsagePayload, RunnerError>) -> Void) {
+        usageQueue.async { [self] in
+            guard let scriptPath = resolveScriptPath() else {
+                completion(.failure(.scriptNotFound))
+                return
+            }
+
+            let python = resolvePythonPath()
+            let args: [String] = python == "/usr/bin/env" ? ["python3", scriptPath, "--usage-json"] : [scriptPath, "--usage-json"]
+
+            var env = ProcessInfo.processInfo.environment
+            let realHome = realUserHomeDirectory().path
+            env["HOME"] = realHome
+            for key in Array(env.keys) where key.hasPrefix("ANTIGRAVITY_") {
+                env.removeValue(forKey: key)
+            }
+            let extraPaths = [
+                realHome + "/.local/bin",
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                "/usr/bin",
+                "/bin"
+            ]
+            let existingPath = env["PATH"] ?? ""
+            let mergedPath = (extraPaths + existingPath.split(separator: ":").map(String.init))
+                .reduce(into: [String]()) { acc, item in
+                    if !item.isEmpty && !acc.contains(item) { acc.append(item) }
+                }
+                .joined(separator: ":")
+            env["PATH"] = mergedPath
+            env.removeValue(forKey: "SWIFTBAR_PLUGIN_REFRESH_REASON")
+
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: python)
+            process.arguments = args
+            process.environment = env
+
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+            process.standardInput = FileHandle.nullDevice
+
+            // The first scan may read tens of GB of local session logs.
+            let timeoutSeconds: TimeInterval = 600.0
+            let timedOutLock = NSLock()
+            var didTimeout = false
+
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            timer.schedule(deadline: .now() + timeoutSeconds)
+            timer.setEventHandler {
+                timedOutLock.lock()
+                didTimeout = true
+                timedOutLock.unlock()
+                if process.isRunning {
+                    let pid = process.processIdentifier
+                    process.terminate()
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                        if process.isRunning && pid > 0 {
+                            kill(pid, SIGKILL)
+                        }
+                    }
+                }
+            }
+
+            do {
+                try process.run()
+            } catch {
+                completion(.failure(.launchFailed))
+                return
+            }
+
+            timer.resume()
+
+            let readGroup = DispatchGroup()
+            var outData = Data()
+
+            readGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                readGroup.leave()
+            }
+            readGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                _ = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                readGroup.leave()
+            }
+
+            process.waitUntilExit()
+            timer.cancel()
+
+            timedOutLock.lock()
+            let wasTimedOut = didTimeout
+            timedOutLock.unlock()
+
+            if wasTimedOut {
+                _ = readGroup.wait(timeout: .now() + 1.0)
+                try? stdoutPipe.fileHandleForReading.close()
+                try? stderrPipe.fileHandleForReading.close()
+                completion(.failure(.timedOut))
+                return
+            }
+
+            readGroup.wait()
+            guard process.terminationStatus == 0 else {
+                completion(.failure(.nonZeroExit))
+                return
+            }
+            do {
+                let payload = try JSONDecoder().decode(UsagePayload.self, from: outData)
                 completion(.success(payload))
             } catch {
                 completion(.failure(.invalidJSON))
